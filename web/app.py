@@ -1479,23 +1479,23 @@ async def set_tag_sticky(req: Request):
 
 @app.post("/api/tag-cost")
 async def set_tag_cost(req: Request):
-    """Cost price (USD) of one lot of a tag; empty value removes it."""
+    """Save cost prices (USD per lot) for several tags: {"costs": {tag: value}}; empty value removes it."""
     body = await req.json()
-    tag = (body.get("tag") or "").strip()
-    if not tag:
-        raise HTTPException(400, "tag required")
-    raw = body.get("cost")
     cfg = load_config()
     costs = cfg.setdefault("tag_cost", {})
-    if raw in (None, ""):
-        costs.pop(tag, None)
-    else:
+    for tag, raw in (body.get("costs") or {}).items():
+        tag = tag.strip()
+        if not tag:
+            continue
+        if raw in (None, ""):
+            costs.pop(tag, None)
+            continue
         try:
             costs[tag] = max(0.0, round(float(raw), 4))
         except (TypeError, ValueError):
-            raise HTTPException(400, "cost must be a number")
+            raise HTTPException(400, f"собівартість для {tag} має бути числом")
     save_config(cfg)
-    return {"ok": True, "tag": tag, "cost": costs.get(tag)}
+    return {"ok": True, "costs": costs}
 
 def _sales_day(date: str) -> str:
     try:
@@ -1587,8 +1587,6 @@ def get_sales(date: str = ""):
         "history": sorted(history.values(), key=lambda h: h["day"], reverse=True),
         "currency": "$" if rate else "₽",
         "rate": round(rate, 2),
-        # without a mounted disk the config file is lost on redeploy; CONFIG_JSON env is the fallback
-        "config_persistent": os.path.ismount(_DATA_DIR),
         "last_sync": _sales_state["last_sync"],
         "error": _sales_state["error"],
     }

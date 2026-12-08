@@ -651,11 +651,12 @@ async function renderSoldOverlay(body, day) {
         <tbody>${tagRows}</tbody>
       </table></div>
       ${s.rate && s.no_cost ? `<div style="font-size:11px;color:var(--yellow);margin-top:6px">⚠ ${s.no_cost} продаж(ів) без собівартості — не враховані в прибутку. Вкажи собівартість для їхнього тегу.</div>` : ''}
-      <div style="font-size:10px;color:var(--sub);margin-top:6px">Прибуток = виручка − собівартість. Собівартість зберігається в конфіг одразу і перераховує всі дні; порожнє поле — не вказано.</div>
-      ${s.config_persistent ? '' : `<div class="row" style="margin-top:8px;font-size:11px;color:var(--yellow)">
-        ⚠ На Render немає постійного диска — після редеплою конфіг береться з CONFIG_JSON. Після зміни собівартості скопіюй і встав у Render → Environment → CONFIG_JSON:
-        <button class="btn-s" onclick="copyConfigJson()">📋 CONFIG_JSON</button>
-      </div>`}
+      <div class="row" style="margin-top:10px">
+        <button class="btn btn-p" id="cost-save">💾 Зберегти собівартість</button>
+        <button class="btn-s" onclick="copyConfigJson()" style="padding:5px 10px">📋 CONFIG_JSON</button>
+        <span style="font-size:10px;color:var(--sub)">Після збереження скопіюй CONFIG_JSON і встав у Render → Environment, щоб пережило редеплой.</span>
+      </div>
+      <div style="font-size:10px;color:var(--sub);margin-top:6px">Прибуток = виручка − собівартість, перераховується за всі дні. Порожнє поле — собівартість не вказана.</div>
     </div>
     <div class="card">
       <div class="card-hd">Продані лоти — ${x(dayLabel)}</div>
@@ -687,13 +688,21 @@ async function renderSoldOverlay(body, day) {
     }
     renderSoldOverlay(body);
   };
-  body.querySelectorAll('.cost-inp').forEach(inp => inp.onchange = async () => {
+  const saveBtn = body.querySelector('#cost-save');
+  body.querySelectorAll('.cost-inp').forEach(inp => inp.oninput = () => { saveBtn.textContent = '💾 Зберегти собівартість *'; });
+  saveBtn.onclick = async () => {
+    const costs = {};
+    body.querySelectorAll('.cost-inp').forEach(inp => { costs[inp.dataset.tag] = inp.value; });
     try {
-      await api('/api/tag-cost', {method: 'POST', body: JSON.stringify({tag: inp.dataset.tag, cost: inp.value})});
-      toast('Собівартість для ' + inp.dataset.tag + (inp.value === '' ? ' прибрано' : ' збережено'));
+      await api('/api/tag-cost', {method: 'POST', body: JSON.stringify({costs})});
+      toast('Собівартість збережено — тепер скопіюй CONFIG_JSON');
       renderSoldOverlay(body);
-    } catch (e) { toast(e.message, false); }
-  });
+    } catch (e) {
+      let msg = e.message;
+      try { msg = JSON.parse(msg).detail || msg; } catch (_) {}
+      toast(msg, false);
+    }
+  };
 }
 
 // ── markets overlay ───────────────────────────────────────────────────────────
