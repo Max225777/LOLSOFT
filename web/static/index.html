@@ -651,7 +651,11 @@ async function renderSoldOverlay(body, day) {
         <tbody>${tagRows}</tbody>
       </table></div>
       ${s.rate && s.no_cost ? `<div style="font-size:11px;color:var(--yellow);margin-top:6px">⚠ ${s.no_cost} продаж(ів) без собівартості — не враховані в прибутку. Вкажи собівартість для їхнього тегу.</div>` : ''}
-      <div style="font-size:10px;color:var(--sub);margin-top:6px">Прибуток = виручка − собівартість. Собівартість зберігається одразу і перераховує всі дні; порожнє поле — не вказано.</div>
+      <div style="font-size:10px;color:var(--sub);margin-top:6px">Прибуток = виручка − собівартість. Собівартість зберігається в конфіг одразу і перераховує всі дні; порожнє поле — не вказано.</div>
+      ${s.config_persistent ? '' : `<div class="row" style="margin-top:8px;font-size:11px;color:var(--yellow)">
+        ⚠ На Render немає постійного диска — після редеплою конфіг береться з CONFIG_JSON. Після зміни собівартості скопіюй і встав у Render → Environment → CONFIG_JSON:
+        <button class="btn-s" onclick="copyConfigJson()">📋 CONFIG_JSON</button>
+      </div>`}
     </div>
     <div class="card">
       <div class="card-hd">Продані лоти — ${x(dayLabel)}</div>

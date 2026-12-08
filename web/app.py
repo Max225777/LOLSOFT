@@ -1587,6 +1587,8 @@ def get_sales(date: str = ""):
         "history": sorted(history.values(), key=lambda h: h["day"], reverse=True),
         "currency": "$" if rate else "₽",
         "rate": round(rate, 2),
+        # without a mounted disk the config file is lost on redeploy; CONFIG_JSON env is the fallback
+        "config_persistent": os.path.ismount(_DATA_DIR),
         "last_sync": _sales_state["last_sync"],
         "error": _sales_state["error"],
     }
