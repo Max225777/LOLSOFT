@@ -598,7 +598,9 @@ async function renderSoldOverlay(body, day) {
     `<div class="stat-tile"><div class="stat-val" style="color:${color}">${val}</div><div class="stat-lbl">${lbl}</div></div>`;
   const dayLabel = s.date === s.today ? 'сьогодні' : s.date === s.yesterday ? 'вчора' : s.date;
   const rev = n => Number(n || 0).toFixed(2) + (s.currency || '$');
-  const rateNote = s.rate ? `курс 1$ = ${s.rate}₽` : '<span style="color:var(--yellow)">курс недоступний — виручка в ₽, прибуток не рахується</span>';
+  const rateNote = s.currency !== '$'
+    ? '<span style="color:var(--yellow)">курс недоступний — виручка в ₽, прибуток не рахується</span>'
+    : !s.rate ? '' : s.rate_source === 'LOLZ' ? `$ від LOLZ (1$ ≈ ${s.rate}₽)` : `курс 1$ = ${s.rate}₽`;
   // profit: null = unknown (no cost price for the tag, or no exchange rate)
   const prof = n => n === null || n === undefined
     ? '<span style="color:var(--sub)">—</span>'
@@ -634,7 +636,7 @@ async function renderSoldOverlay(body, day) {
         ${dayBtn(s.yesterday, 'Вчора')}
         <input type="date" id="sold-date" value="${s.date}" max="${s.today}" style="padding:3px 7px"/>
         <div class="spacer"></div>
-        <span style="font-size:10px;color:var(--sub)">${rateNote} · авто-синхр.: ${s.last_sync || '—'}, кожні 10 хв</span>
+        <span style="font-size:10px;color:var(--sub)">${rateNote ? rateNote + ' · ' : ''}авто-синхр.: ${s.last_sync || '—'}, кожні 10 хв</span>
         <button class="btn-s" id="sold-sync" style="padding:4px 10px">🔄 Оновити за ${x(dayLabel)}</button>
       </div>
       ${s.error ? `<div style="color:var(--red);font-size:11px;margin-top:8px">⚠ ${x(s.error)}</div>` : ''}

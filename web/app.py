@@ -5,6 +5,7 @@ import asyncio
 import io
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -309,6 +310,9 @@ def db_conn() -> sqlite3.Connection:
         amount REAL, sold_ts INTEGER, sold_day TEXT
     )""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_sales_day ON sales(sold_day)")
+    # amount = RUB (incoming_sum); amount_usd = LOLZ's own USD value (convertedIncomingSum), NULL if not given
+    if "amount_usd" not in {r[1] for r in conn.execute("PRAGMA table_info(sales)")}:
+        conn.execute("ALTER TABLE sales ADD COLUMN amount_usd REAL")
     conn.commit()
     return conn
 
@@ -873,7 +877,7 @@ SALES_LOOKUPS_PER_SYNC = 80  # item lookups for tags of sold lots (payments carr
 # LOLZ service tags (set by the market itself) — never used as the sale's tag
 SYSTEM_TAGS = {"автобай", "валидный", "невалид", "перепродан", "перепродан после продажи", "масс. загрузка"}
 _sales_lock  = threading.Lock()
-_sales_state = {"last_sync": "", "error": "", "path": "", "format_logged": False}
+_sales_state = {"last_sync": "", "error": "", "path": "", "format_logged": False, "usd_backfilled": False}
 
 def _fetch_sold_page(token: str, page: int) -> tuple[list[dict], bool]:
     """One page of 'sold_item' payment operations, newest first → (operations, has_next_page)."""
@@ -896,6 +900,24 @@ def _fetch_sold_page(token: str, page: int) -> tuple[list[dict], bool]:
         return ops, bool(ops) if has_next is None else bool(has_next)
     raise requests.HTTPError(f"історія платежів {err}")
 
+def _lolz_usd(converted, rub: float) -> float | None:
+    """USD value of LOLZ's convertedIncomingSum (number or display string like '2.71 $');
+    None when it isn't in dollars (e.g. the account's display currency is RUB)."""
+    if isinstance(converted, (int, float)):
+        num, text = float(converted), ""
+    elif isinstance(converted, str):
+        m = re.search(r"\d[\d\s]*(?:[.,]\d+)?", converted)
+        if not m:
+            return None
+        num, text = float(re.sub(r"\s", "", m.group()).replace(",", ".")), converted.lower()
+    else:
+        return None
+    if any(s in text for s in ("₽", "rub", "руб", "€", "eur", "₴", "uah", "₸", "kzt")):
+        return None
+    if "$" in text or "usd" in text:
+        return num
+    return num if num > 0 and abs(num - rub) > 0.005 else None  # equal to the RUB sum → not converted
+
 def _parse_sale(op: dict) -> dict | None:
     if op.get("operation_type") not in (None, "sold_item"):
         return None
@@ -904,13 +926,15 @@ def _parse_sale(op: dict) -> dict | None:
     ts = int(op.get("operation_date") or 0)
     if not op_id or not ts:
         return None
+    rub = float(op.get("incoming_sum") or item.get("price") or 0)
     return {
-        "op_id":   str(op_id),
-        "item_id": str(op.get("item_id") or item.get("item_id") or ""),
-        "title":   item.get("title") or op.get("title") or "",
-        "tags":    _item_tag_names(item) if item.get("tags") else None,
-        "amount":  float(op.get("incoming_sum") or item.get("price") or 0),
-        "sold_ts": ts,
+        "op_id":      str(op_id),
+        "item_id":    str(op.get("item_id") or item.get("item_id") or ""),
+        "title":      item.get("title") or op.get("title") or "",
+        "tags":       _item_tag_names(item) if item.get("tags") else None,
+        "amount":     rub,
+        "amount_usd": _lolz_usd(op.get("convertedIncomingSum"), rub),
+        "sold_ts":    ts,
     }
 
 def _resolve_sold_item(token: str, item_id: str, budget: list[int]) -> tuple[list[str] | None, str]:
@@ -942,8 +966,11 @@ def _fetch_sold_ops(token: str, page: int) -> tuple[list[dict], bool]:
     if ops and not _sales_state["format_logged"]:
         _sales_state["format_logged"] = True
         sample = ops[0]
-        item_keys = sorted(sample["item"].keys()) if isinstance(sample.get("item"), dict) else "—"
-        broadcaster.emit(f"💰 Формат продажу LOLZ: {sorted(sample.keys())} | item: {item_keys}", "info")
+        rub = float(sample.get("incoming_sum") or 0)
+        usd = _lolz_usd(sample.get("convertedIncomingSum"), rub)
+        verdict = f"{usd}$ (курс LOLZ 1$ ≈ {rub / usd:.2f}₽)" if usd else "не в доларах — рахую за зовнішнім курсом"
+        broadcaster.emit(f"💰 LOLZ продаж: incoming_sum={sample.get('incoming_sum')!r}, "
+                         f"convertedIncomingSum={sample.get('convertedIncomingSum')!r} → {verdict}", "info")
     return ops, has_next
 
 def _resolve_or_defer(token: str, item_id: str, budget: list[int]) -> tuple[list[str] | None, str]:
@@ -959,35 +986,54 @@ def _resolve_or_defer(token: str, item_id: str, budget: list[int]) -> tuple[list
 def _store_sales(conn: sqlite3.Connection, token: str, sales: list[dict], budget: list[int]):
     """Upsert sales; tags/title are looked up first, so the DB write lock is held only briefly."""
     for s in sales:
-        row = conn.execute("SELECT tags FROM sales WHERE op_id=?", (s["op_id"],)).fetchone()
-        if (s["tags"] is None and (row is None or row[0] is None)) or not s["title"]:
+        row = conn.execute("SELECT tags, title FROM sales WHERE op_id=?", (s["op_id"],)).fetchone()
+        need_tags = s["tags"] is None and (row is None or row[0] is None)
+        need_title = not s["title"] and (row is None or not row[1])
+        if need_tags or need_title:
             tags, title = _resolve_or_defer(token, s["item_id"], budget)
             s["tags"] = s["tags"] if s["tags"] is not None else tags
             s["title"] = s["title"] or title
     for s in sales:
         conn.execute(
-            "INSERT INTO sales (op_id,item_id,title,tags,amount,sold_ts,sold_day) VALUES (?,?,?,?,?,?,?)"
+            "INSERT INTO sales (op_id,item_id,title,tags,amount,amount_usd,sold_ts,sold_day)"
+            " VALUES (?,?,?,?,?,?,?,?)"
             " ON CONFLICT(op_id) DO UPDATE SET item_id=excluded.item_id, amount=excluded.amount,"
+            " amount_usd=COALESCE(excluded.amount_usd, sales.amount_usd),"
             " sold_ts=excluded.sold_ts, sold_day=excluded.sold_day,"
             " title=COALESCE(NULLIF(excluded.title,''), sales.title), tags=COALESCE(excluded.tags, sales.tags)",
             (s["op_id"], s["item_id"], s["title"],
              None if s["tags"] is None else json.dumps(s["tags"], ensure_ascii=False),
-             s["amount"], s["sold_ts"], datetime.fromtimestamp(s["sold_ts"], _KYIV_TZ).strftime("%Y-%m-%d")))
+             s["amount"], s["amount_usd"], s["sold_ts"],
+             datetime.fromtimestamp(s["sold_ts"], _KYIV_TZ).strftime("%Y-%m-%d")))
     conn.commit()
 
 def _sync_new_sales(conn: sqlite3.Connection, token: str) -> int:
-    """Pull sales newer than what's stored (stops at the first page that is already known)."""
-    known = {r[0] for r in conn.execute("SELECT op_id FROM sales")}
+    """Pull sales newer than what's stored (stops at the first page that is already known).
+    Once per process it also walks back to fill LOLZ's USD sums into rows imported without them."""
+    known = dict(conn.execute("SELECT op_id, amount_usd FROM sales").fetchall())
+    missing_usd = {k for k, v in known.items() if v is None}
+    backfill = bool(missing_usd) and not _sales_state["usd_backfilled"]
     new: dict[str, dict] = {}
-    for page in range(1, (5 if known else 30) + 1):
+    upd: dict[str, dict] = {}
+    for page in range(1, (30 if not known or backfill else 5) + 1):
         ops, has_next = _fetch_sold_ops(token, page)
-        for s in filter(None, map(_parse_sale, ops)):
+        sales = list(filter(None, map(_parse_sale, ops)))
+        if page == 1 and not any(s["amount_usd"] is not None for s in sales):
+            backfill = False  # LOLZ gives no USD sums: nothing to fill in
+        for s in sales:
             if s["op_id"] not in known:
                 new[s["op_id"]] = s
-        if not has_next or {str(o.get("operation_id") or o.get("id")) for o in ops} <= known:
+            elif backfill and s["op_id"] in missing_usd and s["amount_usd"] is not None:
+                upd[s["op_id"]] = s
+        if not has_next:
             break
+        if {str(o.get("operation_id") or o.get("id")) for o in ops} <= known.keys() \
+                and not (backfill and missing_usd - upd.keys()):
+            break
+    if backfill:
+        _sales_state["usd_backfilled"] = True
     budget = [SALES_LOOKUPS_PER_SYNC]
-    _store_sales(conn, token, list(new.values()), budget)
+    _store_sales(conn, token, list(new.values()) + list(upd.values()), budget)
     # lots whose tags couldn't be resolved earlier, newest first (each costs one item lookup)
     resolved = []
     for op_id, item_id in conn.execute(
@@ -1552,8 +1598,27 @@ def get_sales(date: str = ""):
     today = now_kyiv.strftime("%Y-%m-%d")
     day = _sales_day(date)
     cost = {k: float(v) for k, v in (load_config().get("tag_cost") or {}).items() if v is not None}
-    rate = usd_rate()
-    to_cur = (lambda rub: (rub or 0) / rate) if rate else (lambda rub: rub or 0)
+
+    conn = db_conn()
+    rows = conn.execute("SELECT item_id, title, tags, amount, amount_usd, sold_ts FROM sales"
+                        " WHERE sold_day=? ORDER BY sold_ts DESC", (day,)).fetchall()
+    since = (now_kyiv - timedelta(days=29)).strftime("%Y-%m-%d")
+    hist_rows = conn.execute("SELECT sold_day, tags, amount, amount_usd FROM sales WHERE sold_day>=?",
+                             (since,)).fetchall()
+    conn.close()
+
+    # USD = LOLZ's own sum; the external rate is only a fallback for sales LOLZ gave no USD for
+    need_ext = any(r[4] is None for r in rows) or any(r[3] is None for r in hist_rows)
+    ext_rate = usd_rate() if need_ext else 0.0
+    usd_ok = not need_ext or ext_rate > 0
+    pairs = [(r[2], r[3]) for r in hist_rows if r[2] and r[3]]
+    lolz_rate = sum(a for a, _ in pairs) / sum(u for _, u in pairs) if pairs else 0.0
+
+    def value(rub, usd):
+        # shown amount: USD when every sale has one, else RUB for all (no mixing currencies)
+        if not usd_ok:
+            return rub or 0
+        return usd if usd is not None else (rub or 0) / ext_rate
 
     def pick_tag(tags_json):
         # a lot counts in one tag only: the first that has a cost set, else its first non-system tag
@@ -1562,46 +1627,40 @@ def get_sales(date: str = ""):
         tags = [t for t in (json.loads(tags_json) or []) if t.strip().lower() not in SYSTEM_TAGS]
         return next((t for t in tags if t in cost), tags[0] if tags else "Без тегу")
 
-    def sale_profit(tag, amount):
-        # revenue (USD) minus the tag's cost price; unknown without a cost or an exchange rate
-        return to_cur(amount) - cost[tag] if rate and tag in cost else None
-
-    conn = db_conn()
-    rows = conn.execute("SELECT item_id, title, tags, amount, sold_ts FROM sales"
-                        " WHERE sold_day=? ORDER BY sold_ts DESC", (day,)).fetchall()
-    since = (now_kyiv - timedelta(days=29)).strftime("%Y-%m-%d")
-    hist_rows = conn.execute("SELECT sold_day, tags, amount FROM sales WHERE sold_day>=?", (since,)).fetchall()
-    conn.close()
+    def sale_profit(tag, usd_value):
+        # revenue (USD) minus the tag's cost price; unknown without a cost or a USD value
+        return usd_value - cost[tag] if usd_ok and tag in cost else None
 
     new_row = lambda t: {"tag": t, "count": 0, "amount": 0.0, "profit": 0.0}
     by_tag = {t: new_row(t) for t in sorted(set(_tag_id_map) | set(cost)) if t.strip().lower() not in SYSTEM_TAGS}
     items, no_cost = [], 0
-    for item_id, title, tags, amount, ts in rows:
-        tag = pick_tag(tags)
-        p = sale_profit(tag, amount)
+    for item_id, title, tags, amount, amount_usd, ts in rows:
+        tag, v = pick_tag(tags), value(amount, amount_usd)
+        p = sale_profit(tag, v)
         b = by_tag.setdefault(tag, new_row(tag))
         b["count"] += 1
-        b["amount"] += to_cur(amount)
+        b["amount"] += v
         b["profit"] += p or 0
         no_cost += p is None
-        items.append({"item_id": item_id, "title": title, "tag": tag, "amount": round(to_cur(amount), 2),
+        items.append({"item_id": item_id, "title": title, "tag": tag, "amount": round(v, 2),
                       "profit": None if p is None else round(p, 2),
                       "time": datetime.fromtimestamp(ts, _KYIV_TZ).strftime("%H:%M")})
     for b in by_tag.values():
         b["cost"] = cost.get(b["tag"])
         b["amount"] = round(b["amount"], 2)
-        b["profit"] = round(b["profit"], 2) if rate and b["tag"] in cost else None
+        b["profit"] = round(b["profit"], 2) if usd_ok and b["tag"] in cost else None
 
     history: dict[str, dict] = {}
-    for d, tags, amount in hist_rows:
+    for d, tags, amount, amount_usd in hist_rows:
         h = history.setdefault(d, {"day": d, "count": 0, "amount": 0.0, "profit": 0.0, "no_cost": 0})
-        p = sale_profit(pick_tag(tags), amount)
+        v = value(amount, amount_usd)
+        p = sale_profit(pick_tag(tags), v)
         h["count"] += 1
-        h["amount"] += to_cur(amount)
+        h["amount"] += v
         h["profit"] += p or 0
         h["no_cost"] += p is None
     for h in history.values():
-        h["amount"], h["profit"] = round(h["amount"], 2), round(h["profit"], 2) if rate else None
+        h["amount"], h["profit"] = round(h["amount"], 2), round(h["profit"], 2) if usd_ok else None
 
     tag_rows = sorted(by_tag.values(), key=lambda b: (-b["count"], b["tag"]))
     return {
@@ -1609,13 +1668,14 @@ def get_sales(date: str = ""):
         "yesterday": (now_kyiv - timedelta(days=1)).strftime("%Y-%m-%d"),
         "count": len(rows),
         "amount": round(sum(b["amount"] for b in tag_rows), 2),
-        "profit": round(sum(b["profit"] or 0 for b in tag_rows), 2) if rate else None,
+        "profit": round(sum(b["profit"] or 0 for b in tag_rows), 2) if usd_ok else None,
         "no_cost": no_cost,
         "by_tag": tag_rows,
         "items": items,
         "history": sorted(history.values(), key=lambda h: h["day"], reverse=True),
-        "currency": "$" if rate else "₽",
-        "rate": round(rate, 2),
+        "currency": "$" if usd_ok else "₽",
+        "rate": round(lolz_rate or ext_rate, 2),
+        "rate_source": "LOLZ" if lolz_rate else "",
         "last_sync": _sales_state["last_sync"],
         "error": _sales_state["error"],
     }
