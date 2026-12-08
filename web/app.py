@@ -1223,7 +1223,8 @@ def set_config(body: ConfigIn):
     if not tok or "…" in tok or tok == "****":
         cfg["token"] = old.get("token", "") or os.environ.get("LOLZ_TOKEN", "")
     # edited only from the Sold tab; a stale copy from the markets form must not overwrite it
-    cfg["tag_profit"] = old.get("tag_profit", {})
+    cfg["tag_cost"] = old.get("tag_cost", {})
+    cfg.pop("tag_profit", None)
 
     # Detect if only layout changed (tag_positions) — avoid scheduler restart
     _sched_keys = {"autobump", "autorefresh", "markets"}
@@ -1476,20 +1477,25 @@ async def set_tag_sticky(req: Request):
     save_config(cfg)
     return {"ok": True, "tag": tag, "target": target}
 
-@app.post("/api/tag-profit")
-async def set_tag_profit(req: Request):
+@app.post("/api/tag-cost")
+async def set_tag_cost(req: Request):
+    """Cost price (USD) of one lot of a tag; empty value removes it."""
     body = await req.json()
     tag = (body.get("tag") or "").strip()
-    try:
-        profit = max(0.0, round(float(body.get("profit") or 0), 4))
-    except (TypeError, ValueError):
-        raise HTTPException(400, "profit must be a number")
     if not tag:
         raise HTTPException(400, "tag required")
+    raw = body.get("cost")
     cfg = load_config()
-    cfg.setdefault("tag_profit", {})[tag] = profit
+    costs = cfg.setdefault("tag_cost", {})
+    if raw in (None, ""):
+        costs.pop(tag, None)
+    else:
+        try:
+            costs[tag] = max(0.0, round(float(raw), 4))
+        except (TypeError, ValueError):
+            raise HTTPException(400, "cost must be a number")
     save_config(cfg)
-    return {"ok": True, "tag": tag, "profit": profit}
+    return {"ok": True, "tag": tag, "cost": costs.get(tag)}
 
 def _sales_day(date: str) -> str:
     try:
@@ -1516,16 +1522,20 @@ def get_sales(date: str = ""):
     now_kyiv = datetime.now(_KYIV_TZ)
     today = now_kyiv.strftime("%Y-%m-%d")
     day = _sales_day(date)
-    profit = {k: float(v or 0) for k, v in (load_config().get("tag_profit") or {}).items()}
+    cost = {k: float(v) for k, v in (load_config().get("tag_cost") or {}).items() if v is not None}
     rate = usd_rate()
     to_cur = (lambda rub: (rub or 0) / rate) if rate else (lambda rub: rub or 0)
 
     def pick_tag(tags_json):
-        # a lot counts in one tag only: the first that has a profit set, else its first non-system tag
+        # a lot counts in one tag only: the first that has a cost set, else its first non-system tag
         if tags_json is None:
             return "⏳ визначається"
         tags = [t for t in (json.loads(tags_json) or []) if t.strip().lower() not in SYSTEM_TAGS]
-        return next((t for t in tags if profit.get(t)), tags[0] if tags else "Без тегу")
+        return next((t for t in tags if t in cost), tags[0] if tags else "Без тегу")
+
+    def sale_profit(tag, amount):
+        # revenue (USD) minus the tag's cost price; unknown without a cost or an exchange rate
+        return to_cur(amount) - cost[tag] if rate and tag in cost else None
 
     conn = db_conn()
     rows = conn.execute("SELECT item_id, title, tags, amount, sold_ts FROM sales"
@@ -1534,29 +1544,35 @@ def get_sales(date: str = ""):
     hist_rows = conn.execute("SELECT sold_day, tags, amount FROM sales WHERE sold_day>=?", (since,)).fetchall()
     conn.close()
 
-    by_tag = {t: {"tag": t, "count": 0, "amount": 0.0} for t in sorted(set(_tag_id_map) | set(profit))
-              if t.strip().lower() not in SYSTEM_TAGS}
-    items = []
+    new_row = lambda t: {"tag": t, "count": 0, "amount": 0.0, "profit": 0.0}
+    by_tag = {t: new_row(t) for t in sorted(set(_tag_id_map) | set(cost)) if t.strip().lower() not in SYSTEM_TAGS}
+    items, no_cost = [], 0
     for item_id, title, tags, amount, ts in rows:
         tag = pick_tag(tags)
-        b = by_tag.setdefault(tag, {"tag": tag, "count": 0, "amount": 0.0})
+        p = sale_profit(tag, amount)
+        b = by_tag.setdefault(tag, new_row(tag))
         b["count"] += 1
         b["amount"] += to_cur(amount)
+        b["profit"] += p or 0
+        no_cost += p is None
         items.append({"item_id": item_id, "title": title, "tag": tag, "amount": round(to_cur(amount), 2),
+                      "profit": None if p is None else round(p, 2),
                       "time": datetime.fromtimestamp(ts, _KYIV_TZ).strftime("%H:%M")})
     for b in by_tag.values():
-        b["profit_per"] = profit.get(b["tag"], 0.0)
-        b["profit"] = round(b["count"] * b["profit_per"], 2)
+        b["cost"] = cost.get(b["tag"])
         b["amount"] = round(b["amount"], 2)
+        b["profit"] = round(b["profit"], 2) if rate and b["tag"] in cost else None
 
     history: dict[str, dict] = {}
     for d, tags, amount in hist_rows:
-        h = history.setdefault(d, {"day": d, "count": 0, "amount": 0.0, "profit": 0.0})
+        h = history.setdefault(d, {"day": d, "count": 0, "amount": 0.0, "profit": 0.0, "no_cost": 0})
+        p = sale_profit(pick_tag(tags), amount)
         h["count"] += 1
         h["amount"] += to_cur(amount)
-        h["profit"] += profit.get(pick_tag(tags), 0.0)
+        h["profit"] += p or 0
+        h["no_cost"] += p is None
     for h in history.values():
-        h["amount"], h["profit"] = round(h["amount"], 2), round(h["profit"], 2)
+        h["amount"], h["profit"] = round(h["amount"], 2), round(h["profit"], 2) if rate else None
 
     tag_rows = sorted(by_tag.values(), key=lambda b: (-b["count"], b["tag"]))
     return {
@@ -1564,7 +1580,8 @@ def get_sales(date: str = ""):
         "yesterday": (now_kyiv - timedelta(days=1)).strftime("%Y-%m-%d"),
         "count": len(rows),
         "amount": round(sum(b["amount"] for b in tag_rows), 2),
-        "profit": round(sum(b["profit"] for b in tag_rows), 2),
+        "profit": round(sum(b["profit"] or 0 for b in tag_rows), 2) if rate else None,
+        "no_cost": no_cost,
         "by_tag": tag_rows,
         "items": items,
         "history": sorted(history.values(), key=lambda h: h["day"], reverse=True),
