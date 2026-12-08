@@ -293,7 +293,8 @@ def bump_item(token: str, item_id: str) -> tuple[bool, str]:
 # ─── SQLite ───────────────────────────────────────────────────────────────────
 
 def db_conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.execute("PRAGMA journal_mode=WAL")  # readers don't wait for the sales sync's writes
     conn.execute("""CREATE TABLE IF NOT EXISTS bumps (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         market_name TEXT, tag TEXT,
@@ -313,14 +314,21 @@ def db_conn() -> sqlite3.Connection:
 
 def record_bump(market_name: str, tag: str, item_id: str,
                 item_title: str, success: bool, reason: str):
-    conn = db_conn()
-    conn.execute(
-        "INSERT INTO bumps (market_name,tag,item_id,item_title,success,reason,logged_at)"
-        " VALUES (?,?,?,?,?,?,?)",
-        (market_name, tag, item_id, item_title, int(success), reason,
-         datetime.now(_KYIV_TZ).isoformat(timespec="seconds"))
-    )
-    conn.commit(); conn.close()
+    # stats only: a DB hiccup must never abort the bump/pin flow
+    try:
+        conn = db_conn()
+        try:
+            conn.execute(
+                "INSERT INTO bumps (market_name,tag,item_id,item_title,success,reason,logged_at)"
+                " VALUES (?,?,?,?,?,?,?)",
+                (market_name, tag, item_id, item_title, int(success), reason,
+                 datetime.now(_KYIV_TZ).isoformat(timespec="seconds"))
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except sqlite3.Error as e:
+        broadcaster.emit(f"⚠ [{market_name}] статистику бампу не записано: {e}", "warn")
 
 def today_iso() -> str:
     return datetime.now(_KYIV_TZ).replace(hour=0,minute=0,second=0,microsecond=0).isoformat()
@@ -763,6 +771,10 @@ class MarketEngine:
         now = time.time()
         if _api_limit_until > now or self._stick_blocked.get(iid, 0) > now:
             return
+        if tag.strip() not in _tag_items_cache:
+            # right after a restart the lots cache is empty: we'd see 0 pins and skip unpinning the old one
+            broadcaster.emit(f"📌 [{name}][{tag}] кеш лотів ще вантажиться — закріплення пропущено", "info")
+            return
         pinned = [x for x in _tag_items_cache.get(tag.strip(), []) if _is_pinned(x)]
         if any(str(x.get("item_id", "")) == iid for x in pinned):
             return
@@ -857,6 +869,7 @@ class MarketEngine:
 # ─── Sales (sold lots) ────────────────────────────────────────────────────────
 
 SALES_SYNC_MIN = 10
+SALES_LOOKUPS_PER_SYNC = 80  # item lookups for tags of sold lots (payments carry no tags)
 # LOLZ service tags (set by the market itself) — never used as the sale's tag
 SYSTEM_TAGS = {"автобай", "валидный", "невалид", "перепродан", "перепродан после продажи", "масс. загрузка"}
 _sales_lock  = threading.Lock()
@@ -933,14 +946,25 @@ def _fetch_sold_ops(token: str, page: int) -> tuple[list[dict], bool]:
         broadcaster.emit(f"💰 Формат продажу LOLZ: {sorted(sample.keys())} | item: {item_keys}", "info")
     return ops, has_next
 
+def _resolve_or_defer(token: str, item_id: str, budget: list[int]) -> tuple[list[str] | None, str]:
+    """Like _resolve_sold_item, but a 429 just stops further lookups this round (tags stay NULL for later)."""
+    try:
+        return _resolve_sold_item(token, item_id, budget)
+    except requests.HTTPError as e:
+        if "429" not in str(e):
+            raise
+        budget[0] = 0
+        return None, ""
+
 def _store_sales(conn: sqlite3.Connection, token: str, sales: list[dict], budget: list[int]):
-    """Upsert sales; resolve tags/title only for lots whose tags aren't stored yet."""
+    """Upsert sales; tags/title are looked up first, so the DB write lock is held only briefly."""
     for s in sales:
         row = conn.execute("SELECT tags FROM sales WHERE op_id=?", (s["op_id"],)).fetchone()
         if (s["tags"] is None and (row is None or row[0] is None)) or not s["title"]:
-            tags, title = _resolve_sold_item(token, s["item_id"], budget)
+            tags, title = _resolve_or_defer(token, s["item_id"], budget)
             s["tags"] = s["tags"] if s["tags"] is not None else tags
             s["title"] = s["title"] or title
+    for s in sales:
         conn.execute(
             "INSERT INTO sales (op_id,item_id,title,tags,amount,sold_ts,sold_day) VALUES (?,?,?,?,?,?,?)"
             " ON CONFLICT(op_id) DO UPDATE SET item_id=excluded.item_id, amount=excluded.amount,"
@@ -949,6 +973,7 @@ def _store_sales(conn: sqlite3.Connection, token: str, sales: list[dict], budget
             (s["op_id"], s["item_id"], s["title"],
              None if s["tags"] is None else json.dumps(s["tags"], ensure_ascii=False),
              s["amount"], s["sold_ts"], datetime.fromtimestamp(s["sold_ts"], _KYIV_TZ).strftime("%Y-%m-%d")))
+    conn.commit()
 
 def _sync_new_sales(conn: sqlite3.Connection, token: str) -> int:
     """Pull sales newer than what's stored (stops at the first page that is already known)."""
@@ -961,15 +986,18 @@ def _sync_new_sales(conn: sqlite3.Connection, token: str) -> int:
                 new[s["op_id"]] = s
         if not has_next or {str(o.get("operation_id") or o.get("id")) for o in ops} <= known:
             break
-    budget = [40]
+    budget = [SALES_LOOKUPS_PER_SYNC]
     _store_sales(conn, token, list(new.values()), budget)
-    # lots whose tags couldn't be resolved last time
+    # lots whose tags couldn't be resolved earlier, newest first (each costs one item lookup)
+    resolved = []
     for op_id, item_id in conn.execute(
-            "SELECT op_id, item_id FROM sales WHERE tags IS NULL LIMIT ?", (max(budget[0], 0),)).fetchall():
-        tags, title = _resolve_sold_item(token, item_id, budget)
+            "SELECT op_id, item_id FROM sales WHERE tags IS NULL ORDER BY sold_ts DESC").fetchall():
+        if budget[0] <= 0:
+            break
+        tags, title = _resolve_or_defer(token, item_id, budget)
         if tags is not None:
-            conn.execute("UPDATE sales SET tags=?, title=COALESCE(NULLIF(title,''), ?) WHERE op_id=?",
-                         (json.dumps(tags, ensure_ascii=False), title, op_id))
+            resolved.append((json.dumps(tags, ensure_ascii=False), title, op_id))
+    conn.executemany("UPDATE sales SET tags=?, title=COALESCE(NULLIF(title,''), ?) WHERE op_id=?", resolved)
     conn.commit()
     if new:
         broadcaster.emit(f"💰 Продажі: +{len(new)} нових", "ok")
@@ -989,7 +1017,7 @@ def _resync_day(conn: sqlite3.Connection, token: str, day: str) -> int:
         if not has_next or not ops or min(int(o.get("operation_date") or 0) for o in ops) < t0:
             complete = True
             break
-    _store_sales(conn, token, list(fetched.values()), [40])
+    _store_sales(conn, token, list(fetched.values()), [SALES_LOOKUPS_PER_SYNC])
     if complete:  # drop rows LOLZ no longer lists for that day (e.g. refunded)
         for (op_id,) in conn.execute("SELECT op_id FROM sales WHERE sold_day=?", (day,)).fetchall():
             if op_id not in fetched:
@@ -1086,8 +1114,9 @@ class SchedulerManager:
         self._sched.add_job(_safe_job(self._warmup_cache), "interval", minutes=15,
                             start_date=datetime.now(_KYIV_TZ) + timedelta(minutes=15),
                             id="cache_refresh", replace_existing=True)
+        # first run after the lots cache has loaded, so fresh sales get their tags from it
         self._sched.add_job(_safe_job(sync_sales), "interval", minutes=SALES_SYNC_MIN,
-                            start_date=datetime.now(_KYIV_TZ) + timedelta(seconds=90),
+                            start_date=datetime.now(_KYIV_TZ) + timedelta(minutes=3),
                             id="sales_sync", replace_existing=True)
 
         if not cfg.get("autobump", False) and not cfg.get("autorefresh", False):
