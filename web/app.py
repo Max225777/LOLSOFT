@@ -857,6 +857,8 @@ class MarketEngine:
 # ─── Sales (sold lots) ────────────────────────────────────────────────────────
 
 SALES_SYNC_MIN = 10
+# LOLZ service tags (set by the market itself) — never used as the sale's tag
+SYSTEM_TAGS = {"автобай", "валидный", "невалид", "перепродан", "перепродан после продажи", "масс. загрузка"}
 _sales_lock  = threading.Lock()
 _sales_state = {"last_sync": "", "error": "", "path": "", "format_logged": False}
 
@@ -922,55 +924,89 @@ def _resolve_sold_item(token: str, item_id: str, budget: list[int]) -> tuple[lis
     it = data.get("item") if isinstance(data.get("item"), dict) else data
     return _item_tag_names(it), it.get("title") or ""
 
-def sync_sales():
-    """Pull new sales from LOLZ into the sales table (stops at the first page that is already known)."""
+def _fetch_sold_ops(token: str, page: int) -> tuple[list[dict], bool]:
+    ops, has_next = _fetch_sold_page(token, page)
+    if ops and not _sales_state["format_logged"]:
+        _sales_state["format_logged"] = True
+        sample = ops[0]
+        item_keys = sorted(sample["item"].keys()) if isinstance(sample.get("item"), dict) else "—"
+        broadcaster.emit(f"💰 Формат продажу LOLZ: {sorted(sample.keys())} | item: {item_keys}", "info")
+    return ops, has_next
+
+def _store_sales(conn: sqlite3.Connection, token: str, sales: list[dict], budget: list[int]):
+    """Upsert sales; resolve tags/title only for lots whose tags aren't stored yet."""
+    for s in sales:
+        row = conn.execute("SELECT tags FROM sales WHERE op_id=?", (s["op_id"],)).fetchone()
+        if (s["tags"] is None and (row is None or row[0] is None)) or not s["title"]:
+            tags, title = _resolve_sold_item(token, s["item_id"], budget)
+            s["tags"] = s["tags"] if s["tags"] is not None else tags
+            s["title"] = s["title"] or title
+        conn.execute(
+            "INSERT INTO sales (op_id,item_id,title,tags,amount,sold_ts,sold_day) VALUES (?,?,?,?,?,?,?)"
+            " ON CONFLICT(op_id) DO UPDATE SET item_id=excluded.item_id, amount=excluded.amount,"
+            " sold_ts=excluded.sold_ts, sold_day=excluded.sold_day,"
+            " title=COALESCE(NULLIF(excluded.title,''), sales.title), tags=COALESCE(excluded.tags, sales.tags)",
+            (s["op_id"], s["item_id"], s["title"],
+             None if s["tags"] is None else json.dumps(s["tags"], ensure_ascii=False),
+             s["amount"], s["sold_ts"], datetime.fromtimestamp(s["sold_ts"], _KYIV_TZ).strftime("%Y-%m-%d")))
+
+def _sync_new_sales(conn: sqlite3.Connection, token: str) -> int:
+    """Pull sales newer than what's stored (stops at the first page that is already known)."""
+    known = {r[0] for r in conn.execute("SELECT op_id FROM sales")}
+    new: dict[str, dict] = {}
+    for page in range(1, (5 if known else 30) + 1):
+        ops, has_next = _fetch_sold_ops(token, page)
+        for s in filter(None, map(_parse_sale, ops)):
+            if s["op_id"] not in known:
+                new[s["op_id"]] = s
+        if not has_next or {str(o.get("operation_id") or o.get("id")) for o in ops} <= known:
+            break
+    budget = [40]
+    _store_sales(conn, token, list(new.values()), budget)
+    # lots whose tags couldn't be resolved last time
+    for op_id, item_id in conn.execute(
+            "SELECT op_id, item_id FROM sales WHERE tags IS NULL LIMIT ?", (max(budget[0], 0),)).fetchall():
+        tags, title = _resolve_sold_item(token, item_id, budget)
+        if tags is not None:
+            conn.execute("UPDATE sales SET tags=?, title=COALESCE(NULLIF(title,''), ?) WHERE op_id=?",
+                         (json.dumps(tags, ensure_ascii=False), title, op_id))
+    conn.commit()
+    if new:
+        broadcaster.emit(f"💰 Продажі: +{len(new)} нових", "ok")
+    return len(new)
+
+def _resync_day(conn: sqlite3.Connection, token: str, day: str) -> int:
+    """Re-pull every sale of one Kyiv day from LOLZ and replace that day's rows."""
+    start = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=_KYIV_TZ)
+    t0, t1 = int(start.timestamp()), int((start + timedelta(days=1)).timestamp())
+    fetched: dict[str, dict] = {}
+    complete = False
+    for page in range(1, 61):
+        ops, has_next = _fetch_sold_ops(token, page)
+        for s in filter(None, map(_parse_sale, ops)):
+            if t0 <= s["sold_ts"] < t1:
+                fetched[s["op_id"]] = s
+        if not has_next or not ops or min(int(o.get("operation_date") or 0) for o in ops) < t0:
+            complete = True
+            break
+    _store_sales(conn, token, list(fetched.values()), [40])
+    if complete:  # drop rows LOLZ no longer lists for that day (e.g. refunded)
+        for (op_id,) in conn.execute("SELECT op_id FROM sales WHERE sold_day=?", (day,)).fetchall():
+            if op_id not in fetched:
+                conn.execute("DELETE FROM sales WHERE op_id=?", (op_id,))
+    conn.commit()
+    broadcaster.emit(f"💰 Продажі за {day} оновлено вручну: {len(fetched)} шт", "ok")
+    return len(fetched)
+
+def _run_sales_sync(job) -> str:
+    """Run a sales job with the DB open; returns the error text ('' on success)."""
     token = sched_mgr._token()
-    if not token or _api_limit_until > time.time() or not _sales_lock.acquire(blocking=False):
-        return
+    if not token:
+        return "токен не задано"
     conn = db_conn()
     try:
-        known = {r[0] for r in conn.execute("SELECT op_id FROM sales")}
-        new: list[dict] = []
-        new_ids: set[str] = set()
-        for page in range(1, (5 if known else 30) + 1):
-            ops, has_next = _fetch_sold_page(token, page)
-            if ops and not _sales_state["format_logged"]:
-                _sales_state["format_logged"] = True
-                sample = ops[0]
-                item_keys = sorted(sample["item"].keys()) if isinstance(sample.get("item"), dict) else "—"
-                broadcaster.emit(f"💰 Формат продажу LOLZ: {sorted(sample.keys())} | item: {item_keys}", "info")
-            page_ids = {str(o.get("operation_id") or o.get("id")) for o in ops}
-            for o in ops:
-                s = _parse_sale(o)
-                if s and s["op_id"] not in known and s["op_id"] not in new_ids:
-                    new_ids.add(s["op_id"])
-                    new.append(s)
-            if not has_next or page_ids <= known:
-                break
-
-        budget = [40]
-        for s in new:
-            if s["tags"] is None or not s["title"]:
-                tags, title = _resolve_sold_item(token, s["item_id"], budget)
-                s["tags"] = s["tags"] if s["tags"] is not None else tags
-                s["title"] = s["title"] or title
-            conn.execute(
-                "INSERT OR IGNORE INTO sales (op_id,item_id,title,tags,amount,sold_ts,sold_day) VALUES (?,?,?,?,?,?,?)",
-                (s["op_id"], s["item_id"], s["title"],
-                 None if s["tags"] is None else json.dumps(s["tags"], ensure_ascii=False),
-                 s["amount"], s["sold_ts"],
-                 datetime.fromtimestamp(s["sold_ts"], _KYIV_TZ).strftime("%Y-%m-%d")))
-        # lots whose tags couldn't be resolved last time
-        for op_id, item_id in conn.execute(
-                "SELECT op_id, item_id FROM sales WHERE tags IS NULL LIMIT ?", (max(budget[0], 0),)).fetchall():
-            tags, title = _resolve_sold_item(token, item_id, budget)
-            if tags is not None:
-                conn.execute("UPDATE sales SET tags=?, title=COALESCE(NULLIF(title,''), ?) WHERE op_id=?",
-                             (json.dumps(tags, ensure_ascii=False), title, op_id))
-        conn.commit()
+        job(conn, token)
         _sales_state.update(last_sync=datetime.now(_KYIV_TZ).strftime("%H:%M"), error="")
-        if new:
-            broadcaster.emit(f"💰 Продажі: +{len(new)} нових", "ok")
     except Exception as e:
         conn.commit()
         _sales_state["error"] = str(e)[:150]
@@ -978,7 +1014,41 @@ def sync_sales():
             broadcaster.emit(f"⚠ Продажі: {e}", "warn")
     finally:
         conn.close()
+    return _sales_state["error"]
+
+def sync_sales():
+    usd_rate()  # keep the exchange rate warm for the Sold tab
+    if _api_limit_until > time.time() or not _sales_lock.acquire(blocking=False):
+        return
+    try:
+        _run_sales_sync(_sync_new_sales)
+    finally:
         _sales_lock.release()
+
+# ─── USD exchange rate (LOLZ payments are in RUB) ─────────────────────────────
+
+_fx = {"rub_per_usd": 0.0, "checked": 0.0}
+_FX_SOURCES = (
+    ("https://open.er-api.com/v6/latest/USD", lambda d: d["rates"]["RUB"]),
+    ("https://www.cbr-xml-daily.ru/daily_json.js", lambda d: d["Valute"]["USD"]["Value"] / d["Valute"]["USD"]["Nominal"]),
+)
+
+def usd_rate() -> float:
+    """Rubles per 1 USD, refreshed hourly; 0 if no source has answered yet."""
+    if time.time() - _fx["checked"] < (3600 if _fx["rub_per_usd"] else 600):
+        return _fx["rub_per_usd"]
+    _fx["checked"] = time.time()
+    for url, pick in _FX_SOURCES:
+        try:
+            r = requests.get(url, timeout=8)
+            r.raise_for_status()
+            rate = float(pick(r.json()))
+            if rate > 0:
+                _fx["rub_per_usd"] = rate
+                break
+        except Exception:
+            continue
+    return _fx["rub_per_usd"]
 
 # ─── Scheduler manager ────────────────────────────────────────────────────────
 
@@ -1421,26 +1491,40 @@ async def set_tag_profit(req: Request):
     save_config(cfg)
     return {"ok": True, "tag": tag, "profit": profit}
 
+def _sales_day(date: str) -> str:
+    try:
+        return datetime.strptime(date, "%Y-%m-%d").strftime("%Y-%m-%d")
+    except ValueError:
+        return datetime.now(_KYIV_TZ).strftime("%Y-%m-%d")
+
 @app.post("/api/sales/sync")
-def sales_sync_now():
-    threading.Thread(target=sync_sales, daemon=True).start()
-    return {"ok": True}
+def sales_sync_now(date: str = ""):
+    """Manual refresh: pull new sales, then re-pull the whole chosen day from LOLZ."""
+    day = _sales_day(date)
+    if not _sales_lock.acquire(timeout=120):
+        raise HTTPException(409, "синхронізація вже йде, спробуй за хвилину")
+    try:
+        err = _run_sales_sync(_sync_new_sales) or _run_sales_sync(lambda conn, token: _resync_day(conn, token, day))
+    finally:
+        _sales_lock.release()
+    if err:
+        raise HTTPException(502, f"LOLZ: {err}")
+    return {"ok": True, "day": day}
 
 @app.get("/api/sales")
 def get_sales(date: str = ""):
     now_kyiv = datetime.now(_KYIV_TZ)
     today = now_kyiv.strftime("%Y-%m-%d")
-    try:
-        day = datetime.strptime(date, "%Y-%m-%d").strftime("%Y-%m-%d") if date else today
-    except ValueError:
-        day = today
+    day = _sales_day(date)
     profit = {k: float(v or 0) for k, v in (load_config().get("tag_profit") or {}).items()}
+    rate = usd_rate()
+    to_cur = (lambda rub: (rub or 0) / rate) if rate else (lambda rub: rub or 0)
 
     def pick_tag(tags_json):
-        # a lot counts in one tag only: the first that has a profit set, else its first tag
+        # a lot counts in one tag only: the first that has a profit set, else its first non-system tag
         if tags_json is None:
             return "⏳ визначається"
-        tags = json.loads(tags_json) or []
+        tags = [t for t in (json.loads(tags_json) or []) if t.strip().lower() not in SYSTEM_TAGS]
         return next((t for t in tags if profit.get(t)), tags[0] if tags else "Без тегу")
 
     conn = db_conn()
@@ -1450,14 +1534,15 @@ def get_sales(date: str = ""):
     hist_rows = conn.execute("SELECT sold_day, tags, amount FROM sales WHERE sold_day>=?", (since,)).fetchall()
     conn.close()
 
-    by_tag = {t: {"tag": t, "count": 0, "amount": 0.0} for t in sorted(set(_tag_id_map) | set(profit))}
+    by_tag = {t: {"tag": t, "count": 0, "amount": 0.0} for t in sorted(set(_tag_id_map) | set(profit))
+              if t.strip().lower() not in SYSTEM_TAGS}
     items = []
     for item_id, title, tags, amount, ts in rows:
         tag = pick_tag(tags)
         b = by_tag.setdefault(tag, {"tag": tag, "count": 0, "amount": 0.0})
         b["count"] += 1
-        b["amount"] += amount or 0
-        items.append({"item_id": item_id, "title": title, "tag": tag, "amount": round(amount or 0, 2),
+        b["amount"] += to_cur(amount)
+        items.append({"item_id": item_id, "title": title, "tag": tag, "amount": round(to_cur(amount), 2),
                       "time": datetime.fromtimestamp(ts, _KYIV_TZ).strftime("%H:%M")})
     for b in by_tag.values():
         b["profit_per"] = profit.get(b["tag"], 0.0)
@@ -1468,7 +1553,7 @@ def get_sales(date: str = ""):
     for d, tags, amount in hist_rows:
         h = history.setdefault(d, {"day": d, "count": 0, "amount": 0.0, "profit": 0.0})
         h["count"] += 1
-        h["amount"] += amount or 0
+        h["amount"] += to_cur(amount)
         h["profit"] += profit.get(pick_tag(tags), 0.0)
     for h in history.values():
         h["amount"], h["profit"] = round(h["amount"], 2), round(h["profit"], 2)
@@ -1483,6 +1568,8 @@ def get_sales(date: str = ""):
         "by_tag": tag_rows,
         "items": items,
         "history": sorted(history.values(), key=lambda h: h["day"], reverse=True),
+        "currency": "$" if rate else "₽",
+        "rate": round(rate, 2),
         "last_sync": _sales_state["last_sync"],
         "error": _sales_state["error"],
     }

@@ -597,11 +597,13 @@ async function renderSoldOverlay(body, day) {
   const tile = (val, lbl, color) =>
     `<div class="stat-tile"><div class="stat-val" style="color:${color}">${val}</div><div class="stat-lbl">${lbl}</div></div>`;
   const dayLabel = s.date === s.today ? 'сьогодні' : s.date === s.yesterday ? 'вчора' : s.date;
+  const rev = n => Number(n || 0).toFixed(2) + (s.currency || '$');
+  const rateNote = s.rate ? `курс 1$ = ${s.rate}₽` : '<span style="color:var(--yellow)">курс недоступний — виручка в ₽</span>';
 
   const tagRows = s.by_tag.map(b => `<tr>
       <td style="max-width:220px;${b.count ? '' : 'color:var(--sub)'}">${x(b.tag)}</td>
       <td style="color:${b.count ? 'var(--green)' : 'var(--sub)'};font-weight:600">${b.count}</td>
-      <td>${money(b.amount)}</td>
+      <td>${rev(b.amount)}</td>
       <td><input type="number" class="profit-inp" data-tag="${x(b.tag)}" value="${b.profit_per || ''}" placeholder="0" min="0" step="0.01" style="width:80px;padding:2px 6px"/></td>
       <td style="color:${b.profit ? 'var(--green)' : 'var(--sub)'};font-weight:600">${money(b.profit)}</td>
     </tr>`).join('');
@@ -610,12 +612,12 @@ async function renderSoldOverlay(body, day) {
       <td style="color:var(--sub)">${x(i.time)}</td>
       <td style="max-width:320px">${i.item_id ? `<a href="https://lzt.market/${encodeURIComponent(i.item_id)}/" target="_blank">${x(i.title || '#' + i.item_id)}</a>` : x(i.title)}</td>
       <td>${x(i.tag)}</td>
-      <td>${money(i.amount)}</td>
+      <td>${rev(i.amount)}</td>
     </tr>`).join('')
     : '<tr><td colspan="4" style="color:var(--sub);text-align:center;padding:10px">Продажів немає</td></tr>';
 
   const histRows = s.history.length ? s.history.map(h => `<tr data-day="${h.day}" style="cursor:pointer${h.day === s.date ? ';background:#1a2a10' : ''}">
-      <td>${h.day}</td><td style="font-weight:600">${h.count}</td><td>${money(h.amount)}</td>
+      <td>${h.day}</td><td style="font-weight:600">${h.count}</td><td>${rev(h.amount)}</td>
       <td style="color:var(--green);font-weight:600">${money(h.profit)}</td>
     </tr>`).join('')
     : '<tr><td colspan="4" style="color:var(--sub);text-align:center;padding:10px">Ще немає даних</td></tr>';
@@ -627,14 +629,14 @@ async function renderSoldOverlay(body, day) {
         ${dayBtn(s.yesterday, 'Вчора')}
         <input type="date" id="sold-date" value="${s.date}" max="${s.today}" style="padding:3px 7px"/>
         <div class="spacer"></div>
-        <span style="font-size:10px;color:var(--sub)">синхронізація: ${s.last_sync || '—'} · кожні 10 хв</span>
-        <button class="btn-s" id="sold-sync" style="padding:4px 10px">🔄 Оновити з LOLZ</button>
+        <span style="font-size:10px;color:var(--sub)">${rateNote} · авто-синхр.: ${s.last_sync || '—'}, кожні 10 хв</span>
+        <button class="btn-s" id="sold-sync" style="padding:4px 10px">🔄 Оновити за ${x(dayLabel)}</button>
       </div>
       ${s.error ? `<div style="color:var(--red);font-size:11px;margin-top:8px">⚠ ${x(s.error)}</div>` : ''}
     </div>
     <div class="stat-grid" style="margin-bottom:0">
       ${tile(s.count, 'Продано (' + x(dayLabel) + ')', 'var(--text)')}
-      ${tile(money(s.amount), 'Виручка', 'var(--blue)')}
+      ${tile(rev(s.amount), 'Виручка', 'var(--blue)')}
       ${tile(money(s.profit), 'Прибуток', 'var(--green)')}
     </div>
     <div class="card">
@@ -662,10 +664,18 @@ async function renderSoldOverlay(body, day) {
 
   body.querySelectorAll('[data-day]').forEach(el => el.onclick = () => renderSoldOverlay(body, el.dataset.day));
   body.querySelector('#sold-date').onchange = e => { if (e.target.value) renderSoldOverlay(body, e.target.value); };
-  body.querySelector('#sold-sync').onclick = async () => {
-    try { await api('/api/sales/sync', {method: 'POST'}); toast('Синхронізація з LOLZ запущена'); }
-    catch (e) { toast(e.message, false); }
-    setTimeout(() => renderSoldOverlay(body), 5000);
+  body.querySelector('#sold-sync').onclick = async e => {
+    const btn = e.currentTarget;
+    btn.disabled = true; btn.textContent = '⏳ Оновлюю з LOLZ…';
+    try {
+      await api('/api/sales/sync?date=' + encodeURIComponent(s.date), {method: 'POST'});
+      toast('Продажі за ' + dayLabel + ' оновлено');
+    } catch (err) {
+      let msg = err.message;
+      try { msg = JSON.parse(msg).detail || msg; } catch (_) {}
+      toast(msg, false);
+    }
+    renderSoldOverlay(body);
   };
   body.querySelectorAll('.profit-inp').forEach(inp => inp.onchange = async () => {
     try {
