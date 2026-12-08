@@ -222,6 +222,18 @@ def unstick_item(token: str, item_id: str) -> tuple[bool, str]:
 def _is_pinned(it: dict) -> bool:
     return bool(it.get("is_sticky") or it.get("sticky") or it.get("is_pinned"))
 
+def _item_tag_names(it: dict) -> list[str]:
+    """Names of the user's own tags on a lot (LOLZ gives tags as a dict or list of objects / ids)."""
+    id_to_name = {v: k for k, v in _tag_id_map.items()}
+    raw = it.get("tags") or {}
+    names = []
+    for t in (raw.values() if isinstance(raw, dict) else raw):
+        tid = (t.get("tag_id") or t.get("id")) if isinstance(t, dict) else t
+        name = id_to_name.get(tid) if isinstance(tid, int) else None
+        if name and name not in names:
+            names.append(name)
+    return names
+
 def _bump_ts(it: dict) -> float:
     return it.get("refreshed_date") or it.get("bumped_at") or it.get("up_timestamp") or 0
 
@@ -290,6 +302,12 @@ def db_conn() -> sqlite3.Connection:
         logged_at TEXT
     )""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_logged ON bumps(logged_at)")
+    # tags: JSON list of the lot's tag names; NULL = not resolved yet
+    conn.execute("""CREATE TABLE IF NOT EXISTS sales (
+        op_id TEXT PRIMARY KEY, item_id TEXT, title TEXT, tags TEXT,
+        amount REAL, sold_ts INTEGER, sold_day TEXT
+    )""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_sales_day ON sales(sold_day)")
     conn.commit()
     return conn
 
@@ -836,6 +854,132 @@ class MarketEngine:
                                        f"знято зайвий пін (було {len(pinned)}, ліміт {target})")
 
 
+# ─── Sales (sold lots) ────────────────────────────────────────────────────────
+
+SALES_SYNC_MIN = 10
+_sales_lock  = threading.Lock()
+_sales_state = {"last_sync": "", "error": "", "path": "", "format_logged": False}
+
+def _fetch_sold_page(token: str, page: int) -> tuple[list[dict], bool]:
+    """One page of 'sold_item' payment operations, newest first → (operations, has_next_page)."""
+    paths = [_sales_state["path"]] if _sales_state["path"] else [f"/user/{MY_PROFILE_ID}/payments", "/user/payments"]
+    err = ""
+    for path in paths:
+        resp = requests.get(f"{API_BASE}{path}", params={"type": "sold_item", "page": page},
+                            headers=_headers(token), timeout=30)
+        if resp.status_code == 429:
+            raise requests.HTTPError("429 rate limit")
+        if resp.status_code != 200:
+            err = f"[{resp.status_code}] {resp.text[:120]}"
+            continue
+        _sales_state["path"] = path
+        data = resp.json()
+        ops = data.get("payments") or []
+        if isinstance(ops, dict):
+            ops = list(ops.values())
+        has_next = data.get("hasNextPage")
+        return ops, bool(ops) if has_next is None else bool(has_next)
+    raise requests.HTTPError(f"історія платежів {err}")
+
+def _parse_sale(op: dict) -> dict | None:
+    if op.get("operation_type") not in (None, "sold_item"):
+        return None
+    item = op.get("item") if isinstance(op.get("item"), dict) else {}
+    op_id = op.get("operation_id") or op.get("id")
+    ts = int(op.get("operation_date") or 0)
+    if not op_id or not ts:
+        return None
+    return {
+        "op_id":   str(op_id),
+        "item_id": str(op.get("item_id") or item.get("item_id") or ""),
+        "title":   item.get("title") or op.get("title") or "",
+        "tags":    _item_tag_names(item) if item.get("tags") else None,
+        "amount":  float(op.get("incoming_sum") or item.get("price") or 0),
+        "sold_ts": ts,
+    }
+
+def _resolve_sold_item(token: str, item_id: str, budget: list[int]) -> tuple[list[str] | None, str]:
+    """Tags + title of a sold lot: from the lots cache, else one item API call while budget lasts."""
+    tags, title = [], ""
+    for tag, items in _tag_items_cache.items():
+        for it in items:
+            if str(it.get("item_id", "")) == item_id:
+                tags.append(tag)
+                title = title or it.get("title") or ""
+                break
+    if tags or not item_id:
+        return tags, title
+    if budget[0] <= 0:
+        return None, ""
+    budget[0] -= 1
+    time.sleep(0.3)
+    resp = requests.get(f"{API_BASE}/{item_id}", headers=_headers(token), timeout=20)
+    if resp.status_code == 429:
+        raise requests.HTTPError("429 rate limit")
+    if resp.status_code != 200:
+        return [], ""
+    data = resp.json()
+    it = data.get("item") if isinstance(data.get("item"), dict) else data
+    return _item_tag_names(it), it.get("title") or ""
+
+def sync_sales():
+    """Pull new sales from LOLZ into the sales table (stops at the first page that is already known)."""
+    token = sched_mgr._token()
+    if not token or _api_limit_until > time.time() or not _sales_lock.acquire(blocking=False):
+        return
+    conn = db_conn()
+    try:
+        known = {r[0] for r in conn.execute("SELECT op_id FROM sales")}
+        new: list[dict] = []
+        new_ids: set[str] = set()
+        for page in range(1, (5 if known else 30) + 1):
+            ops, has_next = _fetch_sold_page(token, page)
+            if ops and not _sales_state["format_logged"]:
+                _sales_state["format_logged"] = True
+                sample = ops[0]
+                item_keys = sorted(sample["item"].keys()) if isinstance(sample.get("item"), dict) else "—"
+                broadcaster.emit(f"💰 Формат продажу LOLZ: {sorted(sample.keys())} | item: {item_keys}", "info")
+            page_ids = {str(o.get("operation_id") or o.get("id")) for o in ops}
+            for o in ops:
+                s = _parse_sale(o)
+                if s and s["op_id"] not in known and s["op_id"] not in new_ids:
+                    new_ids.add(s["op_id"])
+                    new.append(s)
+            if not has_next or page_ids <= known:
+                break
+
+        budget = [40]
+        for s in new:
+            if s["tags"] is None or not s["title"]:
+                tags, title = _resolve_sold_item(token, s["item_id"], budget)
+                s["tags"] = s["tags"] if s["tags"] is not None else tags
+                s["title"] = s["title"] or title
+            conn.execute(
+                "INSERT OR IGNORE INTO sales (op_id,item_id,title,tags,amount,sold_ts,sold_day) VALUES (?,?,?,?,?,?,?)",
+                (s["op_id"], s["item_id"], s["title"],
+                 None if s["tags"] is None else json.dumps(s["tags"], ensure_ascii=False),
+                 s["amount"], s["sold_ts"],
+                 datetime.fromtimestamp(s["sold_ts"], _KYIV_TZ).strftime("%Y-%m-%d")))
+        # lots whose tags couldn't be resolved last time
+        for op_id, item_id in conn.execute(
+                "SELECT op_id, item_id FROM sales WHERE tags IS NULL LIMIT ?", (max(budget[0], 0),)).fetchall():
+            tags, title = _resolve_sold_item(token, item_id, budget)
+            if tags is not None:
+                conn.execute("UPDATE sales SET tags=?, title=COALESCE(NULLIF(title,''), ?) WHERE op_id=?",
+                             (json.dumps(tags, ensure_ascii=False), title, op_id))
+        conn.commit()
+        _sales_state.update(last_sync=datetime.now(_KYIV_TZ).strftime("%H:%M"), error="")
+        if new:
+            broadcaster.emit(f"💰 Продажі: +{len(new)} нових", "ok")
+    except Exception as e:
+        conn.commit()
+        _sales_state["error"] = str(e)[:150]
+        if "429" not in str(e):
+            broadcaster.emit(f"⚠ Продажі: {e}", "warn")
+    finally:
+        conn.close()
+        _sales_lock.release()
+
 # ─── Scheduler manager ────────────────────────────────────────────────────────
 
 def _safe_job(fn):
@@ -872,6 +1016,9 @@ class SchedulerManager:
         self._sched.add_job(_safe_job(self._warmup_cache), "interval", minutes=15,
                             start_date=datetime.now(_KYIV_TZ) + timedelta(minutes=15),
                             id="cache_refresh", replace_existing=True)
+        self._sched.add_job(_safe_job(sync_sales), "interval", minutes=SALES_SYNC_MIN,
+                            start_date=datetime.now(_KYIV_TZ) + timedelta(seconds=90),
+                            id="sales_sync", replace_existing=True)
 
         if not cfg.get("autobump", False) and not cfg.get("autorefresh", False):
             return
@@ -914,18 +1061,10 @@ class SchedulerManager:
             broadcaster.emit("━━━ 📦 ОНОВЛЕННЯ КЕШУ ЛОТІВ ━━━", "ok")
             fetch_my_tags(token)
             all_items = fetch_all_my_items(token)
-            id_to_name = {v: k for k, v in _tag_id_map.items()}
             cache: dict[str, list[dict]] = {n: [] for n in _tag_id_map}
             for it in all_items:
-                raw_tags = it.get("tags") or {}
-                tag_objs = raw_tags.values() if isinstance(raw_tags, dict) else raw_tags
-                for t in tag_objs:
-                    if isinstance(t, dict):
-                        tid = t.get("tag_id") or t.get("id")
-                        if tid and tid in id_to_name:
-                            cache[id_to_name[tid]].append(it)
-                    elif isinstance(t, int) and t in id_to_name:
-                        cache[id_to_name[t]].append(it)
+                for tag_name in _item_tag_names(it):
+                    cache[tag_name].append(it)
             # merge: keep our newer bump time if the API lags; pin state always comes from API
             for tag_name, new_items in cache.items():
                 old_by_id = {str(x.get("item_id","")): x for x in _tag_items_cache.get(tag_name, [])}
@@ -1013,6 +1152,8 @@ def set_config(body: ConfigIn):
     tok = cfg.get("token", "")
     if not tok or "…" in tok or tok == "****":
         cfg["token"] = old.get("token", "") or os.environ.get("LOLZ_TOKEN", "")
+    # edited only from the Sold tab; a stale copy from the markets form must not overwrite it
+    cfg["tag_profit"] = old.get("tag_profit", {})
 
     # Detect if only layout changed (tag_positions) — avoid scheduler restart
     _sched_keys = {"autobump", "autorefresh", "markets"}
@@ -1264,6 +1405,87 @@ async def set_tag_sticky(req: Request):
     cfg["tag_sticky"] = tag_sticky
     save_config(cfg)
     return {"ok": True, "tag": tag, "target": target}
+
+@app.post("/api/tag-profit")
+async def set_tag_profit(req: Request):
+    body = await req.json()
+    tag = (body.get("tag") or "").strip()
+    try:
+        profit = max(0.0, round(float(body.get("profit") or 0), 4))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "profit must be a number")
+    if not tag:
+        raise HTTPException(400, "tag required")
+    cfg = load_config()
+    cfg.setdefault("tag_profit", {})[tag] = profit
+    save_config(cfg)
+    return {"ok": True, "tag": tag, "profit": profit}
+
+@app.post("/api/sales/sync")
+def sales_sync_now():
+    threading.Thread(target=sync_sales, daemon=True).start()
+    return {"ok": True}
+
+@app.get("/api/sales")
+def get_sales(date: str = ""):
+    now_kyiv = datetime.now(_KYIV_TZ)
+    today = now_kyiv.strftime("%Y-%m-%d")
+    try:
+        day = datetime.strptime(date, "%Y-%m-%d").strftime("%Y-%m-%d") if date else today
+    except ValueError:
+        day = today
+    profit = {k: float(v or 0) for k, v in (load_config().get("tag_profit") or {}).items()}
+
+    def pick_tag(tags_json):
+        # a lot counts in one tag only: the first that has a profit set, else its first tag
+        if tags_json is None:
+            return "⏳ визначається"
+        tags = json.loads(tags_json) or []
+        return next((t for t in tags if profit.get(t)), tags[0] if tags else "Без тегу")
+
+    conn = db_conn()
+    rows = conn.execute("SELECT item_id, title, tags, amount, sold_ts FROM sales"
+                        " WHERE sold_day=? ORDER BY sold_ts DESC", (day,)).fetchall()
+    since = (now_kyiv - timedelta(days=29)).strftime("%Y-%m-%d")
+    hist_rows = conn.execute("SELECT sold_day, tags, amount FROM sales WHERE sold_day>=?", (since,)).fetchall()
+    conn.close()
+
+    by_tag = {t: {"tag": t, "count": 0, "amount": 0.0} for t in sorted(set(_tag_id_map) | set(profit))}
+    items = []
+    for item_id, title, tags, amount, ts in rows:
+        tag = pick_tag(tags)
+        b = by_tag.setdefault(tag, {"tag": tag, "count": 0, "amount": 0.0})
+        b["count"] += 1
+        b["amount"] += amount or 0
+        items.append({"item_id": item_id, "title": title, "tag": tag, "amount": round(amount or 0, 2),
+                      "time": datetime.fromtimestamp(ts, _KYIV_TZ).strftime("%H:%M")})
+    for b in by_tag.values():
+        b["profit_per"] = profit.get(b["tag"], 0.0)
+        b["profit"] = round(b["count"] * b["profit_per"], 2)
+        b["amount"] = round(b["amount"], 2)
+
+    history: dict[str, dict] = {}
+    for d, tags, amount in hist_rows:
+        h = history.setdefault(d, {"day": d, "count": 0, "amount": 0.0, "profit": 0.0})
+        h["count"] += 1
+        h["amount"] += amount or 0
+        h["profit"] += profit.get(pick_tag(tags), 0.0)
+    for h in history.values():
+        h["amount"], h["profit"] = round(h["amount"], 2), round(h["profit"], 2)
+
+    tag_rows = sorted(by_tag.values(), key=lambda b: (-b["count"], b["tag"]))
+    return {
+        "date": day, "today": today,
+        "yesterday": (now_kyiv - timedelta(days=1)).strftime("%Y-%m-%d"),
+        "count": len(rows),
+        "amount": round(sum(b["amount"] for b in tag_rows), 2),
+        "profit": round(sum(b["profit"] for b in tag_rows), 2),
+        "by_tag": tag_rows,
+        "items": items,
+        "history": sorted(history.values(), key=lambda h: h["day"], reverse=True),
+        "last_sync": _sales_state["last_sync"],
+        "error": _sales_state["error"],
+    }
 
 @app.post("/api/bump-now/{market_name}")
 def bump_now(market_name: str):

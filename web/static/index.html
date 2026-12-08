@@ -182,6 +182,7 @@ tr:hover td{background:#1e1e1e}
       <button class="btn-s" onclick="openOverlay('markets')" style="padding:4px 12px;font-size:12px;font-weight:600;color:var(--text)">🏪 Ринки</button>
       <button class="btn-s" onclick="openOverlay('schedule')" style="padding:4px 12px;font-size:12px;font-weight:600;color:var(--text)">🕐 Розклад</button>
       <button class="btn-s" onclick="openOverlay('settings')" style="padding:4px 12px;font-size:12px;font-weight:600;color:var(--text)">⚙ Налаштування</button>
+      <button class="btn-s" onclick="openOverlay('sold')" style="padding:4px 12px;font-size:12px;font-weight:600;color:var(--green)">💰 Продано</button>
     </div>
     <div id="left-panel-body">
       <div style="display:flex;align-items:center;gap:0;margin-bottom:4px">
@@ -564,7 +565,7 @@ function _dropToCell(toCell) {
 function openOverlay(section) {
   const overlay = document.getElementById('overlay');
   overlay.classList.add('show');
-  const titles = {markets:'🏪 Ринки', schedule:'🕐 Розклад', settings:'⚙ Налаштування'};
+  const titles = {markets:'🏪 Ринки', schedule:'🕐 Розклад', settings:'⚙ Налаштування', sold:'💰 Продано'};
   document.getElementById('overlay-title').textContent = titles[section] || section;
   const body = document.getElementById('overlay-body');
   body.innerHTML = '<div style="color:var(--sub);padding:20px">Завантаження…</div>';
@@ -572,10 +573,107 @@ function openOverlay(section) {
   if (section === 'markets')  renderMarketsOverlay(body);
   if (section === 'schedule') renderScheduleOverlay(body);
   if (section === 'settings') renderSettingsOverlay(body);
+  if (section === 'sold')     renderSoldOverlay(body, '');
 }
 
 function closeOverlay() {
   document.getElementById('overlay').classList.remove('show');
+}
+
+// ── sold overlay ──────────────────────────────────────────────────────────────
+let _soldDay = '';
+const money = n => Number(n || 0).toFixed(2) + '$';
+
+async function renderSoldOverlay(body, day) {
+  if (day !== undefined) _soldDay = day;
+  let s;
+  try { s = await api('/api/sales' + (_soldDay ? '?date=' + encodeURIComponent(_soldDay) : '')); }
+  catch (e) { body.innerHTML = `<div style="color:var(--red);padding:20px">Помилка: ${x(e.message)}</div>`; return; }
+
+  const dayBtn = (d, label) => {
+    const on = s.date === d;
+    return `<button class="btn-s" data-day="${d}" style="padding:4px 12px;${on ? 'background:var(--accent);color:#111;border-color:var(--accent)' : ''}">${label}</button>`;
+  };
+  const tile = (val, lbl, color) =>
+    `<div class="stat-tile"><div class="stat-val" style="color:${color}">${val}</div><div class="stat-lbl">${lbl}</div></div>`;
+  const dayLabel = s.date === s.today ? 'сьогодні' : s.date === s.yesterday ? 'вчора' : s.date;
+
+  const tagRows = s.by_tag.map(b => `<tr>
+      <td style="max-width:220px;${b.count ? '' : 'color:var(--sub)'}">${x(b.tag)}</td>
+      <td style="color:${b.count ? 'var(--green)' : 'var(--sub)'};font-weight:600">${b.count}</td>
+      <td>${money(b.amount)}</td>
+      <td><input type="number" class="profit-inp" data-tag="${x(b.tag)}" value="${b.profit_per || ''}" placeholder="0" min="0" step="0.01" style="width:80px;padding:2px 6px"/></td>
+      <td style="color:${b.profit ? 'var(--green)' : 'var(--sub)'};font-weight:600">${money(b.profit)}</td>
+    </tr>`).join('');
+
+  const itemRows = s.items.length ? s.items.map(i => `<tr>
+      <td style="color:var(--sub)">${x(i.time)}</td>
+      <td style="max-width:320px">${i.item_id ? `<a href="https://lzt.market/${encodeURIComponent(i.item_id)}/" target="_blank">${x(i.title || '#' + i.item_id)}</a>` : x(i.title)}</td>
+      <td>${x(i.tag)}</td>
+      <td>${money(i.amount)}</td>
+    </tr>`).join('')
+    : '<tr><td colspan="4" style="color:var(--sub);text-align:center;padding:10px">Продажів немає</td></tr>';
+
+  const histRows = s.history.length ? s.history.map(h => `<tr data-day="${h.day}" style="cursor:pointer${h.day === s.date ? ';background:#1a2a10' : ''}">
+      <td>${h.day}</td><td style="font-weight:600">${h.count}</td><td>${money(h.amount)}</td>
+      <td style="color:var(--green);font-weight:600">${money(h.profit)}</td>
+    </tr>`).join('')
+    : '<tr><td colspan="4" style="color:var(--sub);text-align:center;padding:10px">Ще немає даних</td></tr>';
+
+  body.innerHTML = `
+    <div class="card">
+      <div class="row">
+        ${dayBtn(s.today, 'Сьогодні')}
+        ${dayBtn(s.yesterday, 'Вчора')}
+        <input type="date" id="sold-date" value="${s.date}" max="${s.today}" style="padding:3px 7px"/>
+        <div class="spacer"></div>
+        <span style="font-size:10px;color:var(--sub)">синхронізація: ${s.last_sync || '—'} · кожні 10 хв</span>
+        <button class="btn-s" id="sold-sync" style="padding:4px 10px">🔄 Оновити з LOLZ</button>
+      </div>
+      ${s.error ? `<div style="color:var(--red);font-size:11px;margin-top:8px">⚠ ${x(s.error)}</div>` : ''}
+    </div>
+    <div class="stat-grid" style="margin-bottom:0">
+      ${tile(s.count, 'Продано (' + x(dayLabel) + ')', 'var(--text)')}
+      ${tile(money(s.amount), 'Виручка', 'var(--blue)')}
+      ${tile(money(s.profit), 'Прибуток', 'var(--green)')}
+    </div>
+    <div class="card">
+      <div class="card-hd">По тегах — ${x(dayLabel)}</div>
+      <div style="overflow-x:auto"><table class="lst-table">
+        <thead><tr><th>Тег</th><th>Продано</th><th>Виручка</th><th>Прибуток з 1 лота</th><th>Прибуток</th></tr></thead>
+        <tbody>${tagRows}</tbody>
+      </table></div>
+      <div style="font-size:10px;color:var(--sub);margin-top:6px">Прибуток з 1 лота зберігається одразу і рахується за всі дні.</div>
+    </div>
+    <div class="card">
+      <div class="card-hd">Продані лоти — ${x(dayLabel)}</div>
+      <div style="overflow-x:auto"><table class="lst-table">
+        <thead><tr><th>Час</th><th>Лот</th><th>Тег</th><th>Виручка</th></tr></thead>
+        <tbody>${itemRows}</tbody>
+      </table></div>
+    </div>
+    <div class="card">
+      <div class="card-hd">Останні 30 днів</div>
+      <div style="overflow-x:auto"><table class="lst-table">
+        <thead><tr><th>Дата</th><th>Продано</th><th>Виручка</th><th>Прибуток</th></tr></thead>
+        <tbody>${histRows}</tbody>
+      </table></div>
+    </div>`;
+
+  body.querySelectorAll('[data-day]').forEach(el => el.onclick = () => renderSoldOverlay(body, el.dataset.day));
+  body.querySelector('#sold-date').onchange = e => { if (e.target.value) renderSoldOverlay(body, e.target.value); };
+  body.querySelector('#sold-sync').onclick = async () => {
+    try { await api('/api/sales/sync', {method: 'POST'}); toast('Синхронізація з LOLZ запущена'); }
+    catch (e) { toast(e.message, false); }
+    setTimeout(() => renderSoldOverlay(body), 5000);
+  };
+  body.querySelectorAll('.profit-inp').forEach(inp => inp.onchange = async () => {
+    try {
+      await api('/api/tag-profit', {method: 'POST', body: JSON.stringify({tag: inp.dataset.tag, profit: inp.value || 0})});
+      toast('Прибуток для ' + inp.dataset.tag + ' збережено');
+      renderSoldOverlay(body);
+    } catch (e) { toast(e.message, false); }
+  });
 }
 
 // ── markets overlay ───────────────────────────────────────────────────────────
