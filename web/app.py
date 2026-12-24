@@ -143,8 +143,9 @@ def fetch_my_tags(token: str) -> list[str]:
             tags.append(t.strip())
     return sorted(set(tags))
 
-def fetch_tag_items_sorted(token: str, tag_id: int, max_pages: int = 20) -> list[dict]:
-    """Fetch active items for a tag sorted by oldest bump first (pdate_to_up)."""
+def fetch_tag_items_sorted(token: str, tag_id: int, max_pages: int = 20, strict: bool = False) -> list[dict]:
+    """Fetch active items for a tag sorted by oldest bump first (pdate_to_up).
+    strict: raise on any error instead of returning a partial list (when the full list must be exact)."""
     result, page = [], 1
     while page <= max_pages:
         resp = requests.get(
@@ -155,30 +156,13 @@ def fetch_tag_items_sorted(token: str, tag_id: int, max_pages: int = 20) -> list
         if resp.status_code == 429:
             raise requests.HTTPError("429 rate limit on item fetch")
         if resp.status_code != 200:
+            if strict:
+                raise requests.HTTPError(f"[{resp.status_code}] {resp.text[:100]} (сторінка {page})")
             break
         items = resp.json().get("items", [])
         if not items:
             break
         result.extend(items)
-        page += 1
-    return result
-
-def fetch_all_my_items(token: str) -> list[dict]:
-    result, seen, page = [], set(), 1
-    while page <= 100:
-        resp = requests.get(f"{API_BASE}/user/items?page={page}",
-                            headers=_headers(token), timeout=30)
-        resp.raise_for_status()
-        items = resp.json().get("items", [])
-        if not items:
-            break
-        added = 0
-        for it in items:
-            iid = it.get("item_id")
-            if iid not in seen:
-                seen.add(iid); result.append(it); added += 1
-        if added == 0:
-            break
         page += 1
     return result
 
@@ -250,14 +234,46 @@ def _set_cached_pin(tag: str, item_id: str, pinned: bool, item: dict | None = No
     if not _update_cached_item(tag, item_id, **pin) and item is not None and tag.strip() in _tag_items_cache:
         _tag_items_cache[tag.strip()].append({**item, **pin})
 
-def _sync_pins_to_cache(tag: str, fresh_items: list[dict]):
-    """Copy live pin state + bump time of freshly fetched lots into the shared cache."""
+def _replace_tag_cache(tag: str, fresh_items: list[dict]):
+    """Make a tag's cache exactly the tag's full live list: sold/deleted lots (and their pins) drop out.
+    Lots already cached keep their object (shared with other tags), updated with live pin state."""
+    known = {str(x.get("item_id", "")): x for lst in _tag_items_cache.values() for x in lst}
+    out = []
     for it in fresh_items:
-        iid = str(it.get("item_id", ""))
-        _set_cached_pin(tag, iid, _is_pinned(it), it)
-        ts = _bump_ts(it)
-        if ts:
-            _update_cached_item(tag, iid, refreshed_date=ts)
+        obj = known.get(str(it.get("item_id", "")))
+        if obj is None:
+            obj = it
+        else:
+            ts = max(_bump_ts(obj), _bump_ts(it))
+            obj.update(it)
+            obj["refreshed_date"] = ts
+        p = _is_pinned(it)
+        obj.update(is_sticky=p, is_pinned=p, sticky=p)
+        out.append(obj)
+    _tag_items_cache[tag.strip()] = out
+
+def _drop_from_cache(item_ids: set[str]):
+    """Remove sold/deleted lots from every tag's cache, so their pins stop counting."""
+    if not item_ids:
+        return
+    for tag, lst in list(_tag_items_cache.items()):
+        if any(str(x.get("item_id", "")) in item_ids for x in lst):
+            _tag_items_cache[tag] = [x for x in lst if str(x.get("item_id", "")) not in item_ids]
+
+def _lot_gone_or_unpinned(token: str, item_id: str) -> tuple[bool, bool]:
+    """Live check of one lot after LOLZ refused to unpin it → (slot_is_free, lot_still_active)."""
+    try:
+        resp = requests.get(f"{API_BASE}/{item_id}", headers=_headers(token), timeout=20)
+    except requests.RequestException:
+        return False, True
+    if resp.status_code == 404:
+        return True, False
+    if resp.status_code != 200:
+        return False, True
+    data = resp.json()
+    it = data.get("item") if isinstance(data.get("item"), dict) else data
+    active = it.get("item_state", "active") == "active"
+    return (not active or not _is_pinned(it)), active
 
 # Global API limit pause: when LOLZ returns "ліміт", all markets pause until this time
 _api_limit_until: float = 0.0
@@ -813,6 +829,18 @@ class MarketEngine:
                 continue
             title = old.get("title") or old.get("title_en") or f"#{old_id}"
             ok_u, err_u = unstick_item(token, old_id)
+            if not ok_u and "[403]" in err_u:
+                # LOLZ refuses to unpin a lot that was sold or is no longer pinned — its slot is already free
+                free, active = _lot_gone_or_unpinned(token, old_id)
+                if free:
+                    if active:
+                        _set_cached_pin(tag, old_id, False)
+                    else:
+                        _drop_from_cache({old_id})
+                    removed += 1
+                    broadcaster.emit(f"{icon} [{name}][{tag}] {title[:40]} вже не закріплений на LOLZ "
+                                     f"({'знято' if active else 'продано'}) — місце вільне", "info")
+                    continue
             if ok_u:
                 _set_cached_pin(tag, old_id, False)
                 removed += 1
@@ -850,7 +878,7 @@ class MarketEngine:
             if _api_limit_until > time.time():
                 return  # pause set mid-loop — abort
             try:
-                items = fetch_tag_items_sorted(token, tag_id)
+                items = fetch_tag_items_sorted(token, tag_id, strict=True)
             except Exception as e:
                 if "429" in str(e):
                     _api_limit_until = time.time() + API_LIMIT_PAUSE_SEC
@@ -862,7 +890,7 @@ class MarketEngine:
                 continue
 
             with self._stick_lock:
-                _sync_pins_to_cache(tag, items)
+                _replace_tag_cache(tag, items)
                 pinned = [x for x in items if _is_pinned(x)]
                 excess = len(pinned) - target
                 if excess > 0:
@@ -1034,6 +1062,7 @@ def _sync_new_sales(conn: sqlite3.Connection, token: str) -> int:
         _sales_state["usd_backfilled"] = True
     budget = [SALES_LOOKUPS_PER_SYNC]
     _store_sales(conn, token, list(new.values()) + list(upd.values()), budget)
+    _drop_from_cache({s["item_id"] for s in new.values()})  # sold lots lose their pin on LOLZ
     # lots whose tags couldn't be resolved earlier, newest first (each costs one item lookup)
     resolved = []
     for op_id, item_id in conn.execute(
@@ -1205,23 +1234,28 @@ class SchedulerManager:
         try:
             broadcaster.emit("━━━ 📦 ОНОВЛЕННЯ КЕШУ ЛОТІВ ━━━", "ok")
             fetch_my_tags(token)
-            all_items = fetch_all_my_items(token)
-            cache: dict[str, list[dict]] = {n: [] for n in _tag_id_map}
-            for it in all_items:
-                for tag_name in _item_tag_names(it):
-                    cache[tag_name].append(it)
-            # merge: keep our newer bump time if the API lags; pin state always comes from API
-            for tag_name, new_items in cache.items():
-                old_by_id = {str(x.get("item_id","")): x for x in _tag_items_cache.get(tag_name, [])}
-                for ni in new_items:
-                    old = old_by_id.get(str(ni.get("item_id", "")))
-                    if old and _bump_ts(old) > (ni.get("refreshed_date") or 0):
-                        ni["refreshed_date"] = _bump_ts(old)
+            # per tag: LOLZ lists at most 10 pages of /user/items (~1000 lots), but every tag fits
+            old_by_id = {str(x.get("item_id", "")): x for lst in _tag_items_cache.values() for x in lst}
+            by_id: dict[str, dict] = {}  # one object per lot, shared by all its tags
+            cache: dict[str, list[dict]] = {}
+            for tag_name, tag_id in list(_tag_id_map.items()):
+                if tag_name.strip().lower() in SYSTEM_TAGS:
+                    continue
+                cache[tag_name] = []
+                for it in fetch_tag_items_sorted(token, tag_id, strict=True):
+                    iid = str(it.get("item_id", ""))
+                    if iid not in by_id:
+                        old = old_by_id.get(iid)  # keep our newer bump time if the API lags
+                        if old and _bump_ts(old) > (it.get("refreshed_date") or 0):
+                            it["refreshed_date"] = _bump_ts(old)
+                        by_id[iid] = it
+                    cache[tag_name].append(by_id[iid])
+                time.sleep(0.3)
             _tag_items_cache = cache
             _cache_loaded_at = datetime.now(_KYIV_TZ).strftime("%H:%M:%S")
             total = sum(len(v) for v in cache.values())
             broadcaster.emit(
-                f"━━━ ✅ КЕШ ГОТОВИЙ: {len(all_items)} лотів | {total} по тегах | {_cache_loaded_at} ━━━", "ok")
+                f"━━━ ✅ КЕШ ГОТОВИЙ: {len(by_id)} лотів | {total} по тегах | {_cache_loaded_at} ━━━", "ok")
         except Exception as e:
             broadcaster.emit(f"⚠ Кеш: {e}", "warn")
 
