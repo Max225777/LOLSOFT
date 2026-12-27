@@ -1572,6 +1572,16 @@ def get_cooldown_stats():
         })
     return sorted(result, key=lambda r: r["tag"])
 
+class TagPositionsIn(BaseModel):
+    positions: dict[str, int]
+
+@app.post("/api/tag-positions")
+def set_tag_positions(body: TagPositionsIn):
+    cfg = load_config()
+    cfg["tag_positions"] = body.positions
+    save_config(cfg)
+    return {"ok": True}
+
 @app.post("/api/tag-sticky")
 async def set_tag_sticky(req: Request):
     body   = await req.json()
